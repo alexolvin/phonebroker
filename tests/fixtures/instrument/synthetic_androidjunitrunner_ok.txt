@@ -1,0 +1,9 @@
+INSTRUMENTATION_RESULT: class=io.github.example.client_b.debug.test.ClientbTest
+INSTRUMENTATION_RESULT: numtests=1
+INSTRUMENTATION_RESULT: failures=0
+INSTRUMENTATION_RESULT: errors=0
+INSTRUMENTATION_RESULT: stream=
+io.github.example.client_b.debug.test.ClientbTest.testSmoke:
+Time: 1.422
+INSTRUMENTATION_RESULT: OK (1 test)
+INSTRUMENTATION_CODE: -1

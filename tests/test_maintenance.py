@@ -24,6 +24,7 @@ def _mock_sync():
     with (
         patch("phonebroker.packages.sync_packages", return_value={"bound": [], "unavailable": [], "unassigned": [], "changed": False}),
         patch("phonebroker.lease.reset_after_lease"),
+        patch("phonebroker.lease.cleanup_media"),
     ):
         yield
 

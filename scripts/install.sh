@@ -41,7 +41,14 @@ OPT_DIR="/opt/phonebroker"
 PHONEBROKER_SHELL="$OPT_DIR/scripts/phonebroker-maintenance"
 LOCAL_CONFIG="$REPO_ROOT/config/broker.local.yaml"
 OWNER_USER="${SUDO_USER:-}"
-[ -n "$OWNER_USER" ] || { echo "[install] ERROR: cannot determine owner user — run via sudo" >&2; exit 1; }
+if [ -z "$OWNER_USER" ]; then
+    if [ "$DRY_RUN" -eq 1 ]; then
+        OWNER_USER="$(id -un)"
+    else
+        echo "[install] ERROR: cannot determine owner user — run via sudo" >&2
+        exit 1
+    fi
+fi
 OWNER_HOME=$(getent passwd "$OWNER_USER" | cut -d: -f6)
 IME_TMP="/tmp/phonebroker-default-ime"
 
@@ -189,7 +196,8 @@ fi
 #   - Otherwise: adb_cmd (auto-detects runuser vs direct)
 if [ "$DRY_RUN" -eq 1 ] && id -u "$PHONEBROKER_USER" &>/dev/null && \
    systemctl is-active phonebroker-adb &>/dev/null 2>&1; then
-    ADB_STATE=$(curl -s --max-time 5 http://127.0.0.1:8090/health 2>/dev/null | \
+    _PF_PORT=$(python3 -c "import yaml; print(yaml.safe_load(open('$REPO_ROOT/config/broker.yaml'))['port'])")
+    ADB_STATE=$(curl -s --max-time 5 "http://127.0.0.1:${_PF_PORT}/health" 2>/dev/null | \
         python3 -c "import json,sys; print(json.load(sys.stdin).get('phone','unavailable'))" 2>/dev/null || echo "unavailable")
 else
     ADB_STATE=$(adb_cmd 10 -s "$SERIAL" get-state 2>/dev/null || echo "unavailable")
@@ -266,38 +274,42 @@ else
         cp "$APK_PATH" "$APK_TMP"
         chmod 644 "$APK_TMP"
     fi
-    # Start install in background (may show MIUI dialog)
+    # Start install in background; confirm the HyperOS "Install via USB" dialog.
+    #
+    # Two things the broker gets for free from reset_before_lease, but install.sh
+    # must do itself or the install auto-denies (INSTALL_FAILED_USER_RESTRICTED):
+    #   1. Wake the screen + dismiss the keyguard, else the taps land on the
+    #      keyguard instead of the dialog.
+    #   2. Tap the dialog by fixed coordinates (this 1080x2400 device), mirroring
+    #      adb.install_apk_autoconfirm. `uiautomator dump` does NOT capture the
+    #      bottom-sheet, so the old dump-and-parse approach never found the button.
     adb_exec_prefix
     if [ "$DRY_RUN" -ne 1 ]; then
+        # Wake + unlock the keyguard so the dialog taps register.
+        adb_cmd -s "$SERIAL" shell input keyevent 224 >/dev/null 2>&1 || true
+        sleep 1
+        adb_cmd -s "$SERIAL" shell input swipe 540 2200 540 1000 200 >/dev/null 2>&1 || true
+        sleep 0.5
         timeout 120 "${ADB_EXEC_PREFIX[@]}" adb -s "$SERIAL" install -r "$APK_TMP" > /tmp/phonebroker-adb-install.log 2>&1 &
         INSTALL_PID=$!
-        # Poll for MIUI ADB install dialog (up to 15s)
-        for _ in $(seq 1 15); do
-            sleep 1
-            if ! kill -0 $INSTALL_PID 2>/dev/null; then
-                break
-            fi
-            BTN=$(adb_cmd -s "$SERIAL" shell "uiautomator dump /sdcard/phonebroker_ui.xml" 2>/dev/null && \
-                  adb_cmd -s "$SERIAL" shell "cat /sdcard/phonebroker_ui.xml" 2>/dev/null | \
-                  python3 -c "
-import sys, re
-from xml.etree import ElementTree
-try:
-    root = ElementTree.fromstring(sys.stdin.read())
-    for node in root.iter('node'):
-        if node.get('text','') == 'Install':
-            m = re.match(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]', node.get('bounds',''))
-            if m:
-                print(f'{(int(m.group(1))+int(m.group(3)))//2} {(int(m.group(2))+int(m.group(4)))//2}')
-except: pass
-" 2>/dev/null || echo "")
-            if [ -n "$BTN" ]; then
-                log "  MIUI dialog detected, tapping Install..."
-                adb_cmd -s "$SERIAL" shell input tap $BTN
-                break
-            fi
-        done
-        wait $INSTALL_PID || die "ADBKeyBoard install failed: $(cat /tmp/phonebroker-adb-install.log)"
+        # Confirm the dialog: warmup 2s, tap "Remember my choice" once, then
+        # re-tap "Install" every second until the install process exits.
+        (
+            sleep 2
+            adb_cmd -s "$SERIAL" shell input tap 160 1980 >/dev/null 2>&1 || true
+            for _ in $(seq 1 15); do
+                kill -0 "$INSTALL_PID" 2>/dev/null || break
+                sleep 1
+                adb_cmd -s "$SERIAL" shell input tap 306 2100 >/dev/null 2>&1 || true
+            done
+        ) &
+        CONFIRM_PID=$!
+        INSTALL_RC=0
+        wait "$INSTALL_PID" || INSTALL_RC=$?
+        wait "$CONFIRM_PID" 2>/dev/null || true
+        if [ "$INSTALL_RC" -ne 0 ]; then
+            die "ADBKeyBoard install failed: $(cat /tmp/phonebroker-adb-install.log)"
+        fi
         rm -f "$APK_TMP"
     else
         echo "[DRY-RUN] ${ADB_EXEC_PREFIX[*]} timeout 120 adb -s $SERIAL install -r $APK_TMP"
@@ -483,22 +495,68 @@ if ! grep -q '^PHONEBROKER_TOKEN_OWNER=' "$ETC_DIR/env" 2>/dev/null; then
     log "  Generated PHONEBROKER_TOKEN_OWNER"
 fi
 
-while IFS= read -r client; do
+# Port from broker.yaml (single source) — always overwritten to env for systemd
+BROKER_PORT=$(python3 -c "
+import yaml
+with open('$REPO_ROOT/config/broker.yaml') as f:
+    print(yaml.safe_load(f)['port'])
+")
+if grep -q '^PHONEBROKER_PORT=' "$ETC_DIR/env" 2>/dev/null; then
+    run bash -c "sed -i \"s/^PHONEBROKER_PORT=.*/PHONEBROKER_PORT=$BROKER_PORT/\" '$ETC_DIR/env'"
+else
+    run bash -c "echo 'PHONEBROKER_PORT=$BROKER_PORT' >> '$ETC_DIR/env'"
+fi
+log "  PHONEBROKER_PORT=$BROKER_PORT"
+
+# Clients: repo defaults + local overrides (merged). For each client, ensure
+# PHONEBROKER_TOKEN_<CLIENT> in /etc/phonebroker/env; if env_file is set,
+# write the same token there (e.g. the agent repo .env for the diag client).
+while IFS='|' read -r client env_file; do
     [ -z "$client" ] && continue
     VAR="PHONEBROKER_TOKEN_$(echo "$client" | tr 'a-z' 'A-Z')"
     if ! grep -q "^${VAR}=" "$ETC_DIR/env" 2>/dev/null; then
         run bash -c "echo '${VAR}=$(_mask_token)' >> '$ETC_DIR/env'"
         log "  Generated ${VAR}"
     fi
+    if [ -n "$env_file" ] && [ "$DRY_RUN" -eq 0 ]; then
+        TOKEN_VAL=$(grep "^${VAR}=" "$ETC_DIR/env" | head -1 | cut -d= -f2-)
+        if [ -n "$TOKEN_VAL" ]; then
+            if [ -f "$env_file" ]; then
+                FILE_OWNER=$(stat -c '%U' "$env_file")
+                if grep -q "^${VAR}=" "$env_file" 2>/dev/null; then
+                    sed -i "s|^${VAR}=.*|${VAR}=${TOKEN_VAL}|" "$env_file"
+                else
+                    echo "${VAR}=${TOKEN_VAL}" >> "$env_file"
+                fi
+                chown "$FILE_OWNER" "$env_file" || die "chown $env_file failed"
+            else
+                run mkdir -p "$(dirname "$env_file")"
+                echo "${VAR}=${TOKEN_VAL}" > "$env_file"
+                if [ -n "$OWNER_USER" ]; then
+                    chown "$OWNER_USER" "$env_file" || die "chown $env_file failed"
+                fi
+                chmod 600 "$env_file"
+            fi
+            log "  Client .env updated: $env_file"
+        fi
+    fi
 done < <(python3 -c "
 import yaml
-try:
-    with open('$REPO_ROOT/config/broker.yaml') as f:
-        cfg = yaml.safe_load(f)
-    for c in cfg.get('clients', {}):
-        print(c)
-except Exception:
-    pass
+
+def load(path):
+    try:
+        with open(path) as f:
+            return yaml.safe_load(f) or {}
+    except (FileNotFoundError, yaml.YAMLError):
+        return {}
+
+merged = {}
+for name, ccfg in (load('$REPO_ROOT/config/broker.yaml').get('clients') or {}).items():
+    merged[name] = (ccfg or {}).get('env_file', '')
+for name, ccfg in (load('$LOCAL_CONFIG').get('clients') or {}).items():
+    merged[name] = (ccfg or {}).get('env_file', '')
+for name, env_file in merged.items():
+    print(f'{name}|{env_file}')
 " 2>/dev/null || true)
 
 run chown root:"$PHONEBROKER_USER" "$ETC_DIR/env"
@@ -506,40 +564,79 @@ run chmod 640 "$ETC_DIR/env"
 
 # ─── 9. /etc/phonebroker/broker.yaml ────────────────────────────────────
 
+# Shared broker config-deployment helpers (validate + /health readiness).
+# Sourced here (after step 7) so /opt/phonebroker/.venv exists and validation
+# uses the exact code the service runs.
+# shellcheck source=scripts/broker_ops.sh
+source "$REPO_ROOT/scripts/broker_ops.sh"
+
 set_step "9-brokeryaml"
 log "Step 9: broker.yaml"
-# Runtime config = repo defaults + local overrides (serial, clients) + phone IME
-run python3 - "$REPO_ROOT/config/broker.yaml" "$LOCAL_CONFIG" "$ETC_DIR/broker.yaml" "$IME_TMP" << 'PYEOF'
-import os, sys, yaml
 
-public_path, local_path, out_path, ime_tmp = sys.argv[1:5]
-with open(public_path) as f:
-    cfg = yaml.safe_load(f)
-try:
-    with open(local_path) as f:
-        local = yaml.safe_load(f) or {}
-except (FileNotFoundError, yaml.YAMLError):
-    local = {}
+# Build the merged config into a temp file (repo defaults + local overrides +
+# phone IME). The runtime file is only overwritten once the checks below pass.
+OUT_TMP="$(mktemp)"
+run bash "$REPO_ROOT/scripts/build_broker_yaml.sh" \
+    "$REPO_ROOT/config/broker.yaml" "$LOCAL_CONFIG" "$OUT_TMP" "$IME_TMP"
 
-serial = (local.get("adb") or {}).get("serial", "")
-if serial and serial != "YOUR_ADB_SERIAL":
-    cfg.setdefault("adb", {})["serial"] = serial
+if [ "$DRY_RUN" -eq 0 ]; then
+    # PB-NL5 STOP-on-mismatch: never silently drop a platform / client /
+    # allowed_client that is in the INSTALLED config but absent from the built
+    # source (repo + local). acceptance_* items are exempt — acceptance adds and
+    # removes them around a run. On divergence: print a diff, restore the
+    # services on the existing config, and STOP without overwriting.
+    if [ -f "$ETC_DIR/broker.yaml" ] && ! python3 - "$ETC_DIR/broker.yaml" "$OUT_TMP" << 'PYEOF'
+import sys, yaml
 
-if local.get("clients"):
-    cfg["clients"] = local["clients"]
+def load(p):
+    try:
+        with open(p) as f:
+            return yaml.safe_load(f) or {}
+    except (FileNotFoundError, yaml.YAMLError):
+        return {}
 
-if os.path.isfile(ime_tmp):
-    with open(ime_tmp) as f:
-        ime = f.read().strip()
-    if ime and ime != "null":
-        cfg.setdefault("ime", {})["system_default"] = ime
-        print(f"[install]   IME written: {ime}")
+installed, built = load(sys.argv[1]), load(sys.argv[2])
+inst_plat = set((installed.get("platforms") or {}).keys())
+built_plat = set((built.get("platforms") or {}).keys())
+inst_client = set((installed.get("clients") or {}).keys())
+built_client = set((built.get("clients") or {}).keys())
+inst_allow = set((installed.get("dev") or {}).get("allowed_clients") or [])
+built_allow = set((built.get("dev") or {}).get("allowed_clients") or [])
 
-with open(out_path, "w") as f:
-    yaml.dump(cfg, f, default_flow_style=False, sort_keys=False)
+dropped = {
+    "platforms": sorted(p for p in inst_plat - built_plat if not p.startswith("acceptance_")),
+    "clients": sorted(c for c in inst_client - built_client if not c.startswith("acceptance_")),
+    "dev.allowed_clients": sorted(str(a) for a in inst_allow - built_allow if not str(a).startswith("acceptance_")),
+}
+if any(dropped.values()):
+    print("[install]   STOP — installed config has items the built source (repo + local) is missing:", file=sys.stderr)
+    for section, vals in dropped.items():
+        for v in vals:
+            print(f"[install]     - {section}: {v}", file=sys.stderr)
+    print("[install]   No overwrite. Add the missing item to config/broker.local.yaml (or the", file=sys.stderr)
+    print("[install]   repo config) so the source carries it, then re-run `sudo make install`.", file=sys.stderr)
+    sys.exit(1)
+print("[install]   Mismatch check OK — no non-acceptance_* platforms/clients/allowed_clients would be dropped")
 PYEOF
+    then
+        rm -f "$OUT_TMP"
+        log "  STOP-on-mismatch: restoring services on the existing config (no overwrite)"
+        run systemctl start phonebroker-nft
+        run systemctl start phonebroker-sshd
+        run systemctl start phonebroker-adb
+        sleep 2
+        run systemctl start phonebroker
+        die "broker.yaml STOP-on-mismatch — installed config kept, services restored"
+    fi
+
+    # Validate the built config with the broker's own model before installing.
+    "$BROKER_OPS_PY" -m phonebroker.config --check "$OUT_TMP"
+fi
+
+run cp -f "$OUT_TMP" "$ETC_DIR/broker.yaml"
 run chown root:"$PHONEBROKER_USER" "$ETC_DIR/broker.yaml"
 run chmod 640 "$ETC_DIR/broker.yaml"
+rm -f "$OUT_TMP"
 
 # ─── 10. SSH key ─────────────────────────────────────────────────────────
 
@@ -599,10 +696,57 @@ run chown -R "$PHONEBROKER_USER:$PHONEBROKER_USER" "$DATA_DIR/.ssh"
 run chmod 700 "$DATA_DIR/.ssh"
 run chmod 600 "$DATA_DIR/.ssh/authorized_keys" 2>/dev/null || true
 
-# ─── 11. Disable user-level ADB ─────────────────────────────────────────
+# ─── 11. Tailscale serve ─────────────────────────────────────────────────
 
-set_step "11-useradb"
-log "Step 11: disable user-level ADB"
+set_step "11-tailscale-serve"
+log "Step 11: tailscale serve"
+TS_SERVE_PORT=$(python3 -c "
+import yaml
+
+def load(path):
+    try:
+        with open(path) as f:
+            return yaml.safe_load(f) or {}
+    except (FileNotFoundError, yaml.YAMLError):
+        return {}
+
+for path in ['$LOCAL_CONFIG', '$REPO_ROOT/config/broker.yaml']:
+    v = (load(path).get('remote') or {}).get('tailscale_serve_https_port')
+    if v is not None:
+        print(v)
+        break
+" 2>/dev/null)
+
+if [ -n "$TS_SERVE_PORT" ]; then
+    log "  Configured HTTPS port: $TS_SERVE_PORT"
+    # Check if port is already occupied by another service.
+    # tailscale serve status format:
+    #   https://<host>:<port> (tailnet only)
+    #   |-- / proxy http://127.0.0.1:<target>
+    SERVE_STATUS=$(tailscale serve status 2>/dev/null || echo "")
+    PORT_LINE=$(echo "$SERVE_STATUS" | grep -n "[:.]${TS_SERVE_PORT} " || true)
+    if [ -n "$PORT_LINE" ]; then
+        LINE_NUM=$(echo "$PORT_LINE" | cut -d: -f1)
+        NEXT_LINE=$(echo "$SERVE_STATUS" | sed -n "$((LINE_NUM+1))p")
+        if echo "$NEXT_LINE" | grep -q "127.0.0.1:${BROKER_PORT}"; then
+            log "  Port $TS_SERVE_PORT already serves our broker — skipping"
+        else
+            log "  ERROR: port $TS_SERVE_PORT is already occupied by another service:"
+            echo "$SERVE_STATUS" >&2
+            die "tailscale serve port $TS_SERVE_PORT is in use by another service (see status above)"
+        fi
+    else
+        run tailscale serve --bg --https="$TS_SERVE_PORT" "http://127.0.0.1:${BROKER_PORT}"
+        log "  tailscale serve --bg --https=$TS_SERVE_PORT http://127.0.0.1:${BROKER_PORT}"
+    fi
+else
+    log "  SKIP: remote.tailscale_serve_https_port not set"
+fi
+
+# ─── 12. Disable user-level ADB ─────────────────────────────────────────
+
+set_step "12-useradb"
+log "Step 12: disable user-level ADB"
 USER_UID=$(id -u "$OWNER_USER" 2>/dev/null || echo "")
 if [ -n "$USER_UID" ]; then
     run runuser -u "$OWNER_USER" -- env XDG_RUNTIME_DIR="/run/user/$USER_UID" \
@@ -610,10 +754,10 @@ if [ -n "$USER_UID" ]; then
         log "  User ADB service not found (OK)"
 fi
 
-# ─── 12. Start services ──────────────────────────────────────────────────
+# ─── 13. Start services ──────────────────────────────────────────────────
 
-set_step "12-start"
-log "Step 12: start services"
+set_step "13-start"
+log "Step 13: start services"
 run systemctl start phonebroker-nft
 run systemctl start phonebroker-sshd
 run systemctl start phonebroker-adb
@@ -622,6 +766,13 @@ if [ "$DRY_RUN" -eq 0 ]; then
 fi
 run systemctl start phonebroker
 log "  Services started (sshd on port 2222)"
+
+# Readiness: poll /health until 200 (restart_readiness_timeout_s from config,
+# no fixed sleep). A bad config or a broker that fails to come up stops the
+# install here instead of reporting success.
+if [ "$DRY_RUN" -eq 0 ]; then
+    broker_wait_ready "$ETC_DIR/broker.yaml"
+fi
 
 # Post-check: verify phonebroker account is unlocked for SSH
 if [ "$DRY_RUN" -eq 0 ]; then

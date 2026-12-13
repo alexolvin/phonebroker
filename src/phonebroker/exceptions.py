@@ -25,15 +25,6 @@ class QueueError(PhoneBrokerError):
     """Queue error."""
 
 
-class SiteLimitExceeded(PhoneBrokerError):
-    """Site limit (interval or daily) exceeded."""
-
-    def __init__(self, reason: str, detail: str):
-        self.reason = reason
-        self.detail = detail
-        super().__init__(f"{reason}: {detail}")
-
-
 class PhoneUnavailableError(PhoneBrokerError):
     """Phone is not in 'device' state."""
 

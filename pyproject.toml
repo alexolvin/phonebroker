@@ -12,6 +12,8 @@ dependencies = [
     "uvicorn[standard]>=0.30",
     "pydantic>=2.0",
     "pyyaml>=6.0",
+    "python-multipart>=0.0.9",
+    "androguard>=4.1",
 ]
 
 [project.optional-dependencies]

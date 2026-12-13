@@ -29,6 +29,15 @@ def init_token_map() -> None:
             _TOKEN_MAP[value] = name.lower()
 
 
+def get_valid_projects() -> set[str]:
+    """Set of all project names in the token map (post-init).
+
+    Used at startup to prune dev_packages rows for clients whose token was
+    removed from the env file.
+    """
+    return set(_TOKEN_MAP.values())
+
+
 def require_project(request: Request) -> str:
     """Extract and validate project from Bearer token. Raises 401/422."""
     auth = request.headers.get("Authorization", "")
@@ -40,6 +49,8 @@ def require_project(request: Request) -> str:
         raise HTTPException(status_code=401, detail="Invalid token")
     if project == "owner":
         raise HTTPException(status_code=403, detail="Owner token on project endpoint")
+    if project == "diag":
+        raise HTTPException(status_code=403, detail="Diag token on project endpoint")
     return project
 
 
@@ -51,3 +62,13 @@ def require_owner(request: Request) -> None:
     token = auth[7:]
     if _TOKEN_MAP.get(token) != "owner":
         raise HTTPException(status_code=401, detail="Invalid owner token")
+
+
+def require_diag_or_owner(request: Request) -> None:
+    """Validate diag or owner token (read-only diagnostics). Raises 401."""
+    auth = request.headers.get("Authorization", "")
+    if not auth.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Missing Bearer token")
+    token = auth[7:]
+    if _TOKEN_MAP.get(token) not in ("owner", "diag"):
+        raise HTTPException(status_code=401, detail="Invalid token (diag or owner required)")

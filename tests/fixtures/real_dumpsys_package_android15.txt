@@ -1,0 +1,10 @@
+  Package [com.android.settings] (6b4fe71):
+    appId=1000
+    sharedUser=SharedUserSetting{a84a296 android.uid.system/1000}
+    pkg=Package{8c27fbc com.android.settings}
+    codePath=/system_ext/priv-app/Settings
+    resourcePath=/system_ext/priv-app/Settings
+    versionCode=35 minSdk=35 targetSdk=35
+    versionName=15
+    flags=[ SYSTEM HAS_CODE ALLOW_CLEAR_USER_DATA ALLOW_BACKUP KILL_AFTER_RESTORE RESTORE_ANY_VERSION ]
+    privateFlags=[ PRIVATE_FLAG_ACTIVITIES_RESIZE_MODE_RESIZEABLE_VIA_SDK_VERSION ALLOW_AUDIO_PLAYBACK_CAPTURE DEFAULT_TO_DEVICE_PROTECTED_STORAGE DIRECT_BOOT_AWARE PARTIALLY_DIRECT_BOOT_AWARE PRIVILEGED SYSTEM_EXT PRIVATE_FLAG_ALLOW_NATIVE_HEAP_POINTER_TAGGING ]

@@ -9,7 +9,7 @@ from unittest.mock import patch
 import pytest
 
 from phonebroker import db, lease
-from phonebroker.exceptions import PhoneUnavailableError, SiteLimitExceeded
+from phonebroker.exceptions import PhoneUnavailableError
 
 
 @pytest.fixture
@@ -23,8 +23,23 @@ def conn():
 
 @patch("phonebroker.lease.adb")
 @patch("phonebroker.lease.reset_before_lease")
+def test_unknown_priority_rejected(mock_reset_before, mock_adb, conn):
+    """Unknown priority is rejected before the phone is touched."""
+    mock_adb.get_phone_state.return_value = "device"
+    with pytest.raises(ValueError, match="priority"):
+        lease.request_lease(
+            conn, project="p", platform="vinted", operation="test",
+            priority="wrong", max_duration_s=60,
+        )
+    mock_reset_before.assert_not_called()
+    mock_adb.get_phone_state.assert_not_called()
+
+
+@patch("phonebroker.lease.adb")
+@patch("phonebroker.lease.reset_before_lease")
 @patch("phonebroker.lease.reset_after_lease")
-def test_revoke_heartbeat_timeout(mock_reset_after, mock_reset_before, mock_adb, conn):
+@patch("phonebroker.lease.cleanup_media")
+def test_revoke_heartbeat_timeout(mock_cleanup, mock_reset_after, mock_reset_before, mock_adb, conn):
     """Lease revoked after heartbeat timeout."""
     mock_adb.get_phone_state.return_value = "device"
 
@@ -52,7 +67,8 @@ def test_revoke_heartbeat_timeout(mock_reset_after, mock_reset_before, mock_adb,
 @patch("phonebroker.lease.adb")
 @patch("phonebroker.lease.reset_before_lease")
 @patch("phonebroker.lease.reset_after_lease")
-def test_revoke_max_duration(mock_reset_after, mock_reset_before, mock_adb, conn):
+@patch("phonebroker.lease.cleanup_media")
+def test_revoke_max_duration(mock_cleanup, mock_reset_after, mock_reset_before, mock_adb, conn):
     """Lease revoked after max_duration_s expires."""
     mock_adb.get_phone_state.return_value = "device"
 
@@ -88,7 +104,8 @@ def test_request_lease_phone_unavailable(mock_adb, conn):
 @patch("phonebroker.lease.adb")
 @patch("phonebroker.lease.reset_before_lease")
 @patch("phonebroker.lease.reset_after_lease")
-def test_complete_lease(mock_reset_after, mock_reset_before, mock_adb, conn):
+@patch("phonebroker.lease.cleanup_media")
+def test_complete_lease(mock_cleanup, mock_reset_after, mock_reset_before, mock_adb, conn):
     """Graceful completion ends lease and resets phone."""
     mock_adb.get_phone_state.return_value = "device"
 
@@ -108,21 +125,47 @@ def test_complete_lease(mock_reset_after, mock_reset_before, mock_adb, conn):
 @patch("phonebroker.lease.adb")
 @patch("phonebroker.lease.reset_before_lease")
 @patch("phonebroker.lease.reset_after_lease")
-def test_site_limit_interval(mock_reset_after, mock_reset_before, mock_adb, conn):
-    """Site limit: interval rejects too-soon lease."""
+@patch("phonebroker.lease.cleanup_media")
+def test_30_sequential_leases_no_rate_limit(
+    mock_cleanup, mock_reset_after, mock_reset_before, mock_adb, conn
+):
+    """PB-NL: 30 sequential marketplace leases + 30 dev leases all succeed.
+
+    Verifies the rate-limit removal: no min_interval, no daily cap.
+    Also verifies exclusive access (2nd concurrent lease → waiting).
+    """
     mock_adb.get_phone_state.return_value = "device"
 
-    # First lease: start and end
-    lease_id, _ = lease.request_lease(
-        conn, project="p1", platform="vinted", operation="test",
-        priority="background", max_duration_s=60,
-    )
-    lease.complete_lease(conn, lease_id, "p1")
-
-    # Second lease immediately: should fail (interval 300s for background)
-    with pytest.raises(SiteLimitExceeded) as exc_info:
-        lease.request_lease(
-            conn, project="p1", platform="vinted", operation="test2",
+    # 30 sequential leases on bazos_cz (marketplace platform)
+    for i in range(30):
+        lease_id, status = lease.request_lease(
+            conn, project="p1", platform="bazos_cz", operation=f"test-{i}",
             priority="background", max_duration_s=60,
         )
-    assert "interval" in str(exc_info.value)
+        assert status == "active", f"lease {i} expected active, got {status}"
+        lease.complete_lease(conn, lease_id, "p1")
+
+    # 30 sequential dev leases
+    for i in range(30):
+        lease_id, status = lease.request_lease(
+            conn, project="client_b", platform="device", operation=f"dev-{i}",
+            priority="background", max_duration_s=60,
+        )
+        assert status == "active", f"dev lease {i} expected active, got {status}"
+        lease.complete_lease(conn, lease_id, "client_b")
+
+    # Exclusive access: 2nd concurrent lease must queue
+    lease_id1, status1 = lease.request_lease(
+        conn, project="p1", platform="bazos_cz", operation="conc-1",
+        priority="background", max_duration_s=60,
+    )
+    assert status1 == "active"
+    lease_id2, status2 = lease.request_lease(
+        conn, project="p2", platform="bazos_cz", operation="conc-2",
+        priority="background", max_duration_s=60,
+    )
+    assert status2 == "waiting", f"2nd concurrent lease expected waiting, got {status2}"
+    # Clean up
+    lease.complete_lease(conn, lease_id1, "p1")
+    db.remove_from_queue(conn, lease_id2)
+    conn.commit()

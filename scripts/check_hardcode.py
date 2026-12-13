@@ -6,6 +6,7 @@ Rules:
 2. Non-loopback IPv4 in URL (src + scripts)
 3. Absolute /snap/ or /home/ paths in .py (no exemption)
 4. Secret/token literal in every git-tracked file (20+ chars, mixed case+digit)
+5. Numeric literal in Pydantic field default or .get() fallback in config.py
 
 Exit 0 = pass, 1 = fail.
 """
@@ -125,6 +126,43 @@ def check_git_tracked_files() -> list[str]:
     return violations
 
 
+# Rule 5: numeric literals in config model defaults / .get() fallbacks
+# Pydantic field with numeric default (excludes 0 sentinel): `field_name: type = 123`
+_CONFIG_FIELD_DEFAULT_RE = re.compile(
+    r"^\s*\w+\s*:\s*[\w\[\]|\s,]+\s*=\s*(0x[0-9a-fA-F]+|\d{1,3}(?:,\s*\d{3})+|\d+)\s*$"
+)
+# Exclude structural zero sentinel
+_CONFIG_FIELD_ZERO_RE = re.compile(r"=\s*0\s*$")
+# .get(key, numeric) or .get(key, dict(key=numeric)) fallback
+_CONFIG_GET_FALLBACK_RE = re.compile(
+    r"\.get\(\s*['\"][^'\"]*['\"]\s*,\s*\d+"
+)
+
+
+def check_config_numeric_literals() -> list[str]:
+    """Rule 5: numeric literals in config.py field defaults and .get() fallbacks."""
+    violations: list[str] = []
+    config_file = SRC / "phonebroker" / "config.py"
+    if not config_file.is_file():
+        return violations
+
+    for lineno, line in enumerate(config_file.read_text(encoding="utf-8").splitlines(), 1):
+        if line.strip().startswith("#"):
+            continue
+        if _CONFIG_FIELD_ZERO_RE.search(line):
+            continue
+        if _CONFIG_FIELD_DEFAULT_RE.match(line):
+            violations.append(
+                f"{config_file}:{lineno}: numeric literal in field default: {line.strip()}"
+            )
+        if _CONFIG_GET_FALLBACK_RE.search(line):
+            violations.append(
+                f"{config_file}:{lineno}: numeric literal in .get() fallback"
+            )
+
+    return violations
+
+
 def main() -> int:
     all_violations: list[str] = []
 
@@ -139,6 +177,9 @@ def main() -> int:
 
     # Rule 4: all git-tracked files
     all_violations.extend(check_git_tracked_files())
+
+    # Rule 5: numeric literals in config model defaults
+    all_violations.extend(check_config_numeric_literals())
 
     if all_violations:
         print("HARDCODE CHECK FAILED! Found forbidden literals:", file=sys.stderr)

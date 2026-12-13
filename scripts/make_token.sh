@@ -2,6 +2,9 @@
 # Generate a project token — run as root: sudo make token PROJECT=<name>
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+source "$SCRIPT_DIR/broker_ops.sh"
+
 PROJECT="${1:?Usage: make token PROJECT=<name>}"
 ETC_ENV="/etc/phonebroker/env"
 BROKER_YAML="/etc/phonebroker/broker.yaml"
@@ -57,7 +60,12 @@ else
     log "No client env_file configured for project '$PROJECT'"
 fi
 
-# Restart service
-systemctl restart phonebroker
+# Restart service: validate the config first (don't restart onto an invalid
+# file), then wait for /health 200 (timeout from config) before declaring done.
+if ! broker_validate "$BROKER_YAML"; then
+    die "config invalid before restart — broker left running on its old config"
+fi
+broker_restart
+broker_wait_ready "$BROKER_YAML"
 
 log "Token generated for project '$PROJECT' (value not displayed)."

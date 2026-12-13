@@ -1,0 +1,18 @@
+==================================================================
+APK: app-debug.apk
+package: io.github.example.client_b.debug
+--- apksigner verify --print-certs ---
+Signer #1 certificate DN: CN=Clientb Debug, OU=Dev, O=AlexOlvin, C=RU
+Signer #1 certificate SHA-256 digest: dbc746ab55b302e9b1e539641b7b085db2b33ef7cceeabb42c07c9056b07432c
+Signer #1 certificate SHA-1 digest: 9a4aa2d1ba1c4ce2fd96ae58a5d84a9796a13c2c
+Signer #1 certificate MD5 digest: 698e4321a2e8e155f42093c3f5085152
+
+==================================================================
+APK: app-debug-androidTest.apk
+package: io.github.example.client_b.debug.test
+--- apksigner verify --print-certs ---
+Signer #1 certificate DN: CN=Clientb Debug, OU=Dev, O=AlexOlvin, C=RU
+Signer #1 certificate SHA-256 digest: dbc746ab55b302e9b1e539641b7b085db2b33ef7cceeabb42c07c9056b07432c
+Signer #1 certificate SHA-1 digest: 9a4aa2d1ba1c4ce2fd96ae58a5d84a9796a13c2c
+Signer #1 certificate MD5 digest: 698e4321a2e8e155f42093c3f5085152
+

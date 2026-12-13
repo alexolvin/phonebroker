@@ -16,7 +16,10 @@ from pathlib import Path
 
 
 def find_violations(source: str) -> list[tuple[int, str]]:
-    """Return [(line, snippet)] of _adb(..., "shell", ...) calls outside _adb_shell."""
+    """Return [(line, snippet)] of:
+    1. _adb(..., "shell", ...) calls outside _adb_shell
+    2. _adb_shell(serial, <string>, ...) calls (string instead of list)
+    """
     tree = ast.parse(source)
 
     # Lines belonging to the _adb_shell function definition (the only
@@ -30,14 +33,28 @@ def find_violations(source: str) -> list[tuple[int, str]]:
 
     violations = []
     for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+            continue
+
+        # Check 1: _adb(..., "shell", ...) outside _adb_shell
         if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id == "_adb"
+            node.func.id == "_adb"
             and len(node.args) >= 2
             and isinstance(node.args[1], ast.Constant)
             and node.args[1].value == "shell"
             and node.lineno not in adb_shell_lines
+        ):
+            violations.append(
+                (node.lineno, source.splitlines()[node.lineno - 1].strip())
+            )
+            continue
+
+        # Check 2: _adb_shell(serial, <string>, ...) — string instead of list
+        if (
+            node.func.id == "_adb_shell"
+            and len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant)
+            and isinstance(node.args[1].value, str)
         ):
             violations.append(
                 (node.lineno, source.splitlines()[node.lineno - 1].strip())
@@ -51,30 +68,52 @@ def self_test(adb_path: Path) -> bool:
     1. Pristine copy must not be flagged.
     2. A clone with an injected direct _adb(..., "shell", ...) call
        outside _adb_shell must be detected.
+    3. A clone with an injected _adb_shell(serial, "string", ...) call
+       (string instead of list) must be detected.
     """
     src = adb_path.read_text(encoding="utf-8")
     if find_violations(src):
         print("FAIL: self-test — pristine adb.py flagged", file=sys.stderr)
         return False
 
+    # Probe 1: direct _adb(..., "shell", ...) outside _adb_shell
     anchor = "def get_phone_state"
-    injected = src.replace(
+    injected1 = src.replace(
         anchor,
         'def _probe_bypass(serial):\n'
-        '    return _adb(serial, "shell", "cat /etc/passwd")\n'
+        '    return _adb(serial, "shell", "cat /etc/passwd", timeout_s=30)\n'
         "\n\n\n" + anchor,
         1,
     )
-    if injected == src:
-        print("FAIL: self-test — could not inject probe (anchor missing)",
+    if injected1 == src:
+        print("FAIL: self-test — could not inject probe 1 (anchor missing)",
               file=sys.stderr)
         return False
-
     with tempfile.TemporaryDirectory() as tmp:
         clone = Path(tmp) / "adb.py"
-        clone.write_text(injected, encoding="utf-8")
+        clone.write_text(injected1, encoding="utf-8")
         if not find_violations(clone.read_text(encoding="utf-8")):
-            print("FAIL: self-test — injected violation not detected",
+            print("FAIL: self-test — injected _adb shell bypass not detected",
+                  file=sys.stderr)
+            return False
+
+    # Probe 2: _adb_shell(serial, "string", ...) — string instead of list
+    injected2 = src.replace(
+        anchor,
+        'def _probe_string_arg(serial):\n'
+        '    return _adb_shell(serial, "pm list packages", timeout_s=30)\n'
+        "\n\n\n" + anchor,
+        1,
+    )
+    if injected2 == src:
+        print("FAIL: self-test — could not inject probe 2 (anchor missing)",
+              file=sys.stderr)
+        return False
+    with tempfile.TemporaryDirectory() as tmp:
+        clone = Path(tmp) / "adb.py"
+        clone.write_text(injected2, encoding="utf-8")
+        if not find_violations(clone.read_text(encoding="utf-8")):
+            print("FAIL: self-test — injected string-arg _adb_shell not detected",
                   file=sys.stderr)
             return False
     return True

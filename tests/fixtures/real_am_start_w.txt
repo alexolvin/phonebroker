@@ -1,0 +1,7 @@
+Starting: Intent { cmp=com.android.settings/.MainSettings }
+Status: ok
+LaunchState: COLD
+Activity: com.android.settings/.MiuiSettings
+TotalTime: 645
+WaitTime: 652
+Complete

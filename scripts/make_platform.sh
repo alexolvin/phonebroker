@@ -1,16 +1,26 @@
 #!/usr/bin/env bash
-# Direct platform binding: sudo make platform ID=<name> PACKAGE=<pkg>
+# Direct platform binding: sudo make platform ID=<name> PACKAGE=<package>
 # Unbind: sudo make platform ID=<name> PACKAGE=-
-# Verifies package via pm path, writes /etc/phonebroker/broker.yaml,
-# restarts phonebroker, checks /health.
+#
+# PB-NL5 single source of truth: the binding is written into
+# config/broker.local.yaml (gitignored), then the runtime config
+# /etc/phonebroker/broker.yaml is re-derived from repo + local via
+# broker_apply_rederived (validate → restart → poll /health; on any failure both
+# local and runtime are rolled back). This is what makes `make platform`
+# survive `make install` (before PB-NL5 the runtime file was edited in place, so
+# `make install` dropped owner-only platforms — the 2026-12-03 aukro_cz incident).
 set -euo pipefail
 
 ID="${1:?Usage: make platform ID=<name> PACKAGE=<package>}"
 PACKAGE="${2:?Usage: make platform ID=<name> PACKAGE=<package>}"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/adb_cmd.sh"
+source "$SCRIPT_DIR/broker_ops.sh"
 
+LOCAL_CONFIG="$REPO_ROOT/config/broker.local.yaml"
+REPO_CONFIG="$REPO_ROOT/config/broker.yaml"
 ETC_BROKER="/etc/phonebroker/broker.yaml"
 
 [ -f "$ETC_BROKER" ] || { echo "ERROR: $ETC_BROKER not found — run 'sudo make install' first" >&2; exit 1; }
@@ -28,49 +38,25 @@ if [ "$PACKAGE" != "-" ]; then
     echo "[platform] Found: $PM_PATH"
 fi
 
-# Update /etc/phonebroker/broker.yaml
-ID="$ID" PACKAGE="$PACKAGE" ETC_BROKER="$ETC_BROKER" python3 << 'PYEOF'
-import os
+# --- PB-NL5: write the binding into the single source of truth (local config) ---
+PACKAGE_ARG="$PACKAGE"
+[ "$PACKAGE_ARG" = "-" ] && PACKAGE_ARG=""
+python3 "$SCRIPT_DIR/local_platforms.py" "$LOCAL_CONFIG" set "$ID" "$PACKAGE_ARG"
+echo "[platform] Local config updated: platforms.$ID.package = '${PACKAGE_ARG}'"
 
-import yaml
-
-etc_broker = os.environ["ETC_BROKER"]
-platform_id = os.environ["ID"]
-package = os.environ["PACKAGE"]
-
-with open(etc_broker) as f:
-    cfg = yaml.safe_load(f)
-
-if "platforms" not in cfg:
-    cfg["platforms"] = {}
-
-if platform_id not in cfg["platforms"]:
-    # New platform: add with default limits
-    cfg["platforms"][platform_id] = {"package": "", "limits": {}}
-    print(f"[platform] Created new platform entry: {platform_id}")
-
-if package == "-":
-    cfg["platforms"][platform_id]["package"] = ""
-    print(f"[platform] Unbound: {platform_id}")
-else:
-    cfg["platforms"][platform_id]["package"] = package
-    print(f"[platform] Bound: {platform_id} → {package}")
-
-with open(etc_broker, "w") as f:
-    yaml.dump(cfg, f, default_flow_style=False, sort_keys=False)
-PYEOF
-
-# Restart phonebroker
-echo "[platform] Restarting phonebroker..."
-systemctl restart phonebroker
-
-# Health check
-sleep 2
-HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8090/health)
-if [ "$HTTP_CODE" = "200" ]; then
-    echo "[platform] /health: OK (200)"
+# Re-derive the runtime from repo + local; validate → restart → poll /health.
+# On any failure, both the runtime and the local config are rolled back and the
+# broker is brought back on the previous runtime config.
+if broker_apply_rederived "$LOCAL_CONFIG" "$REPO_CONFIG" "$ETC_BROKER"; then
+    # The local config was written by root — hand it back to the invoking user.
+    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+        chown "$SUDO_USER:$SUDO_USER" "$LOCAL_CONFIG"
+    fi
+    echo "[platform] Done — '$ID' → '${PACKAGE_ARG}' (source: $LOCAL_CONFIG)."
 else
-    echo "WARNING: /health returned $HTTP_CODE" >&2
+    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+        [ -f "$LOCAL_CONFIG" ] && chown "$SUDO_USER:$SUDO_USER" "$LOCAL_CONFIG"
+    fi
+    echo "ERROR: re-derive failed — runtime and local config rolled back, broker on previous config" >&2
+    exit 1
 fi
-
-echo "[platform] Done."

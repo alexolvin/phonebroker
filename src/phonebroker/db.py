@@ -6,7 +6,7 @@ race conditions on the single active lease constraint.
 
 import sqlite3
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from phonebroker.config import get_data_dir
@@ -24,7 +24,8 @@ CREATE TABLE IF NOT EXISTS leases (
     expires_at TEXT,
     ended_at TEXT,
     status TEXT NOT NULL,
-    last_package TEXT
+    last_package TEXT,
+    op_running INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS one_active_lease
@@ -57,17 +58,6 @@ CREATE TABLE IF NOT EXISTS journal (
 CREATE INDEX IF NOT EXISTS idx_journal_lease ON journal(lease_id);
 CREATE INDEX IF NOT EXISTS idx_journal_date ON journal(created_at);
 
-CREATE TABLE IF NOT EXISTS site_leases (
-    id TEXT PRIMARY KEY,
-    platform TEXT NOT NULL,
-    project TEXT NOT NULL,
-    priority TEXT NOT NULL,
-    started_at TEXT NOT NULL,
-    ended_at TEXT
-);
-
-CREATE INDEX IF NOT EXISTS idx_site_platform ON site_leases(platform, priority, ended_at);
-
 CREATE TABLE IF NOT EXISTS counters (
     name TEXT PRIMARY KEY,
     value INTEGER NOT NULL DEFAULT 0
@@ -78,6 +68,7 @@ CREATE TABLE IF NOT EXISTS platform_packages (
     package TEXT NOT NULL,
     source TEXT NOT NULL DEFAULT 'auto',
     available INTEGER NOT NULL DEFAULT 1,
+    version_name TEXT,
     updated_at TEXT NOT NULL
 );
 
@@ -92,6 +83,24 @@ CREATE TABLE IF NOT EXISTS maintenance (
     active INTEGER NOT NULL DEFAULT 0,
     started_at TEXT,
     renew_deadline TEXT
+);
+
+CREATE TABLE IF NOT EXISTS settings (
+    name TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS dev_packages (
+    package TEXT PRIMARY KEY,
+    client TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('app', 'test')),
+    target_package TEXT,
+    instrumentation TEXT,
+    apk_sha256 TEXT,
+    cert_sha256 TEXT,
+    version_code INTEGER,
+    installed_at TEXT NOT NULL,
+    lease_id TEXT
 );
 """
 
@@ -115,7 +124,33 @@ def get_connection(db_path: Path | None = None) -> sqlite3.Connection:
 def init_db(conn: sqlite3.Connection) -> None:
     """Create tables and indexes if they don't exist."""
     conn.executescript(_SCHEMA)
+    _migrate(conn)
     conn.commit()
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Apply additive column migrations to existing databases."""
+    cols = [r["name"] for r in conn.execute("PRAGMA table_info(platform_packages)")]
+    if "version_name" not in cols:
+        conn.execute("ALTER TABLE platform_packages ADD COLUMN version_name TEXT")
+    lease_cols = [r["name"] for r in conn.execute("PRAGMA table_info(leases)")]
+    if "op_running" not in lease_cols:
+        conn.execute("ALTER TABLE leases ADD COLUMN op_running INTEGER NOT NULL DEFAULT 0")
+    dev_pkg_cols = [r["name"] for r in conn.execute("PRAGMA table_info(dev_packages)")]
+    if "instrumentation" not in dev_pkg_cols:
+        conn.execute("ALTER TABLE dev_packages ADD COLUMN instrumentation TEXT")
+    # lease_state table for dev-ops state restoration
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS lease_state ("
+        "lease_id TEXT NOT NULL,"
+        "key TEXT NOT NULL,"
+        "value TEXT NOT NULL,"
+        "PRIMARY KEY (lease_id, key)"
+        ")"
+    )
+    # PB-NL: drop the old site_leases table (rate limits removed)
+    conn.execute("DROP TABLE IF EXISTS site_leases")
+    conn.execute("DROP INDEX IF EXISTS idx_site_platform")
 
 
 # ─── Leases ───────────────────────────────────────────────────────────────
@@ -129,9 +164,15 @@ def create_lease(
     operation: str,
     priority: str,
     max_duration_s: int,
+    lease_id: str | None = None,
 ) -> str:
-    """Create a lease record. Caller must be inside BEGIN IMMEDIATE."""
-    lease_id = str(uuid.uuid4())
+    """Create a lease record. Caller must be inside BEGIN IMMEDIATE.
+
+    If lease_id is given (queue promotion), the lease reuses the queue
+    entry's id so the client can poll the same id through waiting → active.
+    """
+    if lease_id is None:
+        lease_id = str(uuid.uuid4())
     conn.execute(
         "INSERT INTO leases (id, project, platform, operation, priority, "
         "max_duration_s, status) VALUES (?, ?, ?, ?, ?, ?, 'waiting')",
@@ -141,24 +182,23 @@ def create_lease(
 
 
 def activate_lease(conn: sqlite3.Connection, lease_id: str) -> None:
-    """Activate a lease. Raises sqlite3.IntegrityError if another is active."""
-    now = _now()
-    conn.execute(
-        "UPDATE leases SET status='active', acquired_at=?, last_heartbeat=?, "
-        "expires_at=datetime(?, '+' || ? || ' seconds') WHERE id=?",
-        (now, now, now, "(SELECT max_duration_s FROM leases WHERE id=?)".replace("?", lease_id), lease_id),
-    )
-    # Simpler: compute expires_at in Python
+    """Activate a lease.
+
+    Raises ValueError if the lease does not exist, sqlite3.IntegrityError
+    if another lease is active.
+    """
     row = conn.execute(
         "SELECT max_duration_s FROM leases WHERE id=?", (lease_id,)
     ).fetchone()
-    if row:
-        from datetime import timedelta
-        expires = datetime.fromisoformat(now) + timedelta(seconds=row["max_duration_s"])
-        conn.execute(
-            "UPDATE leases SET expires_at=? WHERE id=?",
-            (expires.isoformat(), lease_id),
-        )
+    if row is None:
+        raise ValueError(f"Lease {lease_id} not found")
+    now = _now()
+    expires = datetime.fromisoformat(now) + timedelta(seconds=row["max_duration_s"])
+    conn.execute(
+        "UPDATE leases SET status='active', acquired_at=?, last_heartbeat=?, "
+        "expires_at=? WHERE id=?",
+        (now, now, expires.isoformat(), lease_id),
+    )
 
 
 def get_active_lease(conn: sqlite3.Connection) -> sqlite3.Row | None:
@@ -183,6 +223,14 @@ def heartbeat_lease(conn: sqlite3.Connection, lease_id: str) -> None:
     conn.execute(
         "UPDATE leases SET last_heartbeat=? WHERE id=? AND status='active'",
         (_now(), lease_id),
+    )
+
+
+def set_op_running(conn: sqlite3.Connection, lease_id: str, running: bool) -> None:
+    """Set or clear the op_running flag on a lease."""
+    conn.execute(
+        "UPDATE leases SET op_running=? WHERE id=? AND status='active'",
+        (int(running), lease_id),
     )
 
 
@@ -313,56 +361,46 @@ def prune_journal(conn: sqlite3.Connection, older_than: str) -> int:
     return cur.rowcount
 
 
-# ─── Site limits ─────────────────────────────────────────────────────────
+# ─── Settings ─────────────────────────────────────────────────────────────
 
 
-def record_site_lease_start(
-    conn: sqlite3.Connection, *, platform: str, project: str, priority: str
-) -> str:
-    sid = str(uuid.uuid4())
+def get_setting(conn: sqlite3.Connection, name: str) -> str | None:
+    """Return a setting value, or None if not set."""
+    row = conn.execute("SELECT value FROM settings WHERE name=?", (name,)).fetchone()
+    return row["value"] if row else None
+
+
+def set_setting(conn: sqlite3.Connection, name: str, value: str) -> None:
+    """Upsert a setting value."""
     conn.execute(
-        "INSERT INTO site_leases (id, platform, project, priority, started_at) "
-        "VALUES (?, ?, ?, ?, ?)",
-        (sid, platform, project, priority, _now()),
-    )
-    return sid
-
-
-def record_site_lease_end(conn: sqlite3.Connection, site_lease_id: str) -> None:
-    conn.execute(
-        "UPDATE site_leases SET ended_at=? WHERE id=?", (_now(), site_lease_id)
+        "INSERT INTO settings (name, value) VALUES (?, ?) "
+        "ON CONFLICT(name) DO UPDATE SET value=excluded.value",
+        (name, value),
     )
 
 
-def check_site_interval(
-    conn: sqlite3.Connection, *, platform: str, priority: str, min_interval_s: int
-) -> bool:
-    """Returns True if the interval has passed (OK to proceed)."""
-    if min_interval_s <= 0:
-        return True
-    row = conn.execute(
-        "SELECT MAX(ended_at) as last_end FROM site_leases "
-        "WHERE platform=? AND priority=? AND ended_at IS NOT NULL",
-        (platform, priority),
-    ).fetchone()
-    if not row or row["last_end"] is None:
-        return True
-    from datetime import timedelta
-    last_end = datetime.fromisoformat(row["last_end"])
-    return datetime.now(UTC) - last_end >= timedelta(seconds=min_interval_s)
+# ─── Lease state (dev-ops state for restoration) ───────────────────────
 
 
-def check_site_daily_limit(
-    conn: sqlite3.Connection, *, platform: str, priority: str, max_daily: int
-) -> bool:
-    """Returns True if the daily limit has NOT been reached."""
-    today = datetime.now(UTC).strftime("%Y-%m-%d")
+def set_lease_state(conn: sqlite3.Connection, lease_id: str, key: str, value: str) -> None:
+    """Save a state value for later restoration (once per lease)."""
+    conn.execute(
+        "INSERT OR IGNORE INTO lease_state (lease_id, key, value) VALUES (?, ?, ?)",
+        (lease_id, key, value),
+    )
+
+
+def get_lease_state(conn: sqlite3.Connection, lease_id: str, key: str) -> str | None:
+    """Get a saved state value. Returns None if not set."""
     row = conn.execute(
-        "SELECT COUNT(*) as n FROM site_leases "
-        "WHERE platform=? AND priority=? AND date(started_at)=?",
-        (platform, priority, today),
+        "SELECT value FROM lease_state WHERE lease_id=? AND key=?", (lease_id, key)
     ).fetchone()
-    return (row["n"] if row else 0) < max_daily
+    return row["value"] if row else None
+
+
+def clear_lease_state(conn: sqlite3.Connection, lease_id: str) -> None:
+    """Remove all state entries for a lease (called on cleanup)."""
+    conn.execute("DELETE FROM lease_state WHERE lease_id=?", (lease_id,))
 
 
 # ─── Platform packages (auto/manual bindings + availability) ──────────────
@@ -375,14 +413,17 @@ def upsert_platform_package(
     package: str,
     source: str,
     available: bool,
+    version_name: str | None = None,
 ) -> None:
     conn.execute(
-        "INSERT INTO platform_packages (platform, package, source, available, updated_at) "
-        "VALUES (?, ?, ?, ?, ?) "
+        "INSERT INTO platform_packages "
+        "(platform, package, source, available, version_name, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?) "
         "ON CONFLICT(platform) DO UPDATE SET "
         "package=excluded.package, source=excluded.source, "
-        "available=excluded.available, updated_at=excluded.updated_at",
-        (platform, package, source, int(available), _now()),
+        "available=excluded.available, version_name=excluded.version_name, "
+        "updated_at=excluded.updated_at",
+        (platform, package, source, int(available), version_name, _now()),
     )
 
 
@@ -434,3 +475,82 @@ def get_unassigned_packages(conn: sqlite3.Connection) -> list[str]:
         "SELECT package FROM unassigned_packages ORDER BY package"
     ).fetchall()
     return [r["package"] for r in rows]
+
+
+# ─── Dev packages (PB-U: package ownership) ──────────────────────────────
+
+
+def get_dev_package(conn: sqlite3.Connection, package: str) -> sqlite3.Row | None:
+    """Get the dev_packages row for a package, or None."""
+    return conn.execute(
+        "SELECT * FROM dev_packages WHERE package=?", (package,)
+    ).fetchone()
+
+
+def record_dev_package(
+    conn: sqlite3.Connection,
+    *,
+    package: str,
+    client: str,
+    kind: str,
+    target_package: str | None,
+    instrumentation: str | None = None,
+    apk_sha256: str | None,
+    cert_sha256: str | None,
+    version_code: int | None,
+    lease_id: str,
+) -> None:
+    """Insert or update a dev_packages record.
+
+    ``instrumentation`` is the test APK's manifest ``<instrumentation>`` runner
+    class (e.g. a custom ``MyAppTestRunner``); captured at install so the
+    instrument op can invoke the right runner without re-deriving it from a
+    device ``dumpsys`` that may not expose it.
+    """
+    conn.execute(
+        "INSERT OR REPLACE INTO dev_packages "
+        "(package, client, kind, target_package, instrumentation, apk_sha256, "
+        "cert_sha256, version_code, installed_at, lease_id) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            package, client, kind, target_package, instrumentation, apk_sha256,
+            cert_sha256, version_code, _now(), lease_id,
+        ),
+    )
+
+
+def remove_dev_package(conn: sqlite3.Connection, package: str) -> None:
+    """Remove a dev_packages record."""
+    conn.execute("DELETE FROM dev_packages WHERE package=?", (package,))
+
+
+def get_client_dev_packages(conn: sqlite3.Connection, client: str) -> list[str]:
+    """All packages owned by a client."""
+    rows = conn.execute(
+        "SELECT package FROM dev_packages WHERE client=? ORDER BY package",
+        (client,),
+    ).fetchall()
+    return [r["package"] for r in rows]
+
+
+def get_dev_package_names(conn: sqlite3.Connection) -> set[str]:
+    """Set of all package names in dev_packages (for sync exclusion)."""
+    rows = conn.execute("SELECT package FROM dev_packages").fetchall()
+    return {r["package"] for r in rows}
+
+
+def prune_orphaned_dev_packages(conn: sqlite3.Connection, valid_clients: set[str]) -> int:
+    """Remove dev_packages rows for clients not in ``valid_clients``.
+
+    Called at broker startup (after ``init_token_map``) to clean up ownership
+    records for clients whose token was removed from the env file. Packages on
+    the device are NOT touched — only the ownership rows are deleted.
+    Returns the number of rows removed.
+    """
+    rows = conn.execute("SELECT DISTINCT client FROM dev_packages").fetchall()
+    removed = 0
+    for row in rows:
+        if row["client"] not in valid_clients:
+            cur = conn.execute("DELETE FROM dev_packages WHERE client=?", (row["client"],))
+            removed += cur.rowcount
+    return removed

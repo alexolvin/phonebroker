@@ -92,3 +92,13 @@ dist/
 
 # APK (downloaded by install, not committed)
 assets/
+
+# Clientb dev-APK test fixtures (outside git; sha256 + source committed)
+tests/fixtures/apk/*.apk
+
+# One-off data backups (phone media, not source)
+archive/
+
+# TZ stage evidence (curated raw logs for each stage) — not runtime logs
+!evidence/
+!evidence/**

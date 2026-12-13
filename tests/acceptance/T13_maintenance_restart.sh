@@ -5,7 +5,10 @@
 #      ends maintenance with result=broker_restart, queue resumed.
 set -euo pipefail
 
-BASE="http://127.0.0.1:8090"
+# shellcheck disable=SC2034
+TEST_NAME="T13"
+source "$(cd "$(dirname "$0")" && pwd)/common.sh"
+
 TOKEN="${ACCEPTANCE_TOKEN_A:?}"
 OWNER_TOKEN="${PHONEBROKER_TOKEN_OWNER:?}"
 PLATFORM="acceptance_test"
@@ -14,57 +17,48 @@ LEASE_ID=""
 
 cleanup() {
     if [ -n "$LEASE_ID" ]; then
-        curl -sf -X DELETE "$BASE/lease/$LEASE_ID" -H "Authorization: Bearer $TOKEN" >/dev/null 2>&1 || true
+        curl -sS -X DELETE "$BASE/lease/$LEASE_ID" -H "Authorization: Bearer $TOKEN" >/dev/null 2>&1 || true
     fi
 }
 trap cleanup EXIT
 
-wait_healthy() {
-    for _ in $(seq 1 30); do
-        if curl -sf --max-time 2 "$BASE/health" >/dev/null; then
-            return 0
-        fi
-        sleep 1
-    done
-    echo "FAIL: broker not healthy"
-    exit 1
-}
-
 request_lease() {
-    curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE/lease" \
+    curl -sS -o /dev/null -w "%{http_code}" -X POST "$BASE/lease" \
         -H "Authorization: Bearer $TOKEN" \
         -H "Content-Type: application/json" \
         -d "{\"platform\":\"$PLATFORM\",\"operation\":\"T13-test\",\"priority\":\"background\",\"max_duration_s\":30}"
 }
 
+wait_healthy
+
 # ─── Part 1: maintenance survives broker restart ──────────────────────────
 
-curl -sf -X POST "$BASE/maintenance/start" \
+curl_check -X POST "$BASE/maintenance/start" \
     -H "Authorization: Bearer $OWNER_TOKEN" >/dev/null
 
-systemctl restart phonebroker
+sysctl restart phonebroker
 wait_healthy
 
 HTTP_CODE=$(request_lease)
-[ "$HTTP_CODE" = "423" ] || { echo "FAIL: part1 expected 423 after restart, got $HTTP_CODE"; exit 1; }
+[ "$HTTP_CODE" = "423" ] || { echo "FAIL: part1 expected 423 after restart, got $HTTP_CODE" >&2; exit 1; }
 
 # ─── Part 2: expired renew deadline → broker_restart on startup ──────────
 
 # Broker is down: renew cannot happen, deadline (60s) expires while stopped
-systemctl stop phonebroker
+sysctl stop phonebroker
 sleep 65
-systemctl start phonebroker
+sysctl start phonebroker
 wait_healthy
 
 HTTP_CODE=$(request_lease)
 case "$HTTP_CODE" in
     201|202) : ;;
-    *) echo "FAIL: part2 queue not resumed, got $HTTP_CODE"; exit 1 ;;
+    *) echo "FAIL: part2 queue not resumed, got $HTTP_CODE" >&2; exit 1 ;;
 esac
 
 # Clean up the resumed lease (201 → active)
 if [ "$HTTP_CODE" = "201" ]; then
-    LEASE_ID=$(curl -sf "$BASE/leases" -H "Authorization: Bearer $TOKEN" | \
+    LEASE_ID=$(curl_check "$BASE/leases" -H "Authorization: Bearer $TOKEN" | \
         python3 -c "import json,sys; leases=json.load(sys.stdin); print([l['id'] for l in leases if l['status']=='active'][0])" 2>/dev/null || echo "")
 fi
 
@@ -77,6 +71,6 @@ row = conn.execute(
 print(row[0] if row else "")
 EOF
 )
-[ "$RESULT" = "broker_restart" ] || { echo "FAIL: expected maintenance_end result=broker_restart, got '$RESULT'"; exit 1; }
+[ "$RESULT" = "broker_restart" ] || { echo "FAIL: expected maintenance_end result=broker_restart, got '$RESULT'" >&2; exit 1; }
 
 echo "PASS: T13 maintenance restart"

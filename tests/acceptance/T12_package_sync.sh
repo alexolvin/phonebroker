@@ -3,20 +3,24 @@
 # Run as root: sudo make acceptance
 set -euo pipefail
 
+# shellcheck disable=SC2034
+TEST_NAME="T12"
+source "$(cd "$(dirname "$0")" && pwd)/common.sh"
+
 [ "$(id -u)" = "0" ] || { echo "SKIP: must run as root"; exit 0; }
 
-BROKER_URL="http://127.0.0.1:8090"
 TOKEN=$(grep '^PHONEBROKER_TOKEN_OWNER=' /etc/phonebroker/env | cut -d= -f2-)
-
 [ -n "$TOKEN" ] || { echo "SKIP: no owner token"; exit 0; }
 
+wait_healthy
+
 # 1. Start maintenance
-START_RESP=$(curl -sf -X POST "$BROKER_URL/maintenance/start" \
+START_RESP=$(curl_check -X POST "$BASE/maintenance/start" \
     -H "Authorization: Bearer $TOKEN")
 echo "start: $START_RESP"
 
 # 2. End maintenance (triggers package sync)
-END_RESP=$(curl -sf -X POST "$BROKER_URL/maintenance/end" \
+END_RESP=$(curl_check -X POST "$BASE/maintenance/end" \
     -H "Authorization: Bearer $TOKEN")
 echo "end: $END_RESP"
 
@@ -33,7 +37,7 @@ print(f'  sync: bound={len(sync[\"bound\"])}, unavailable={len(sync[\"unavailabl
 "
 
 # 4. Check /health includes platforms
-HEALTH=$(curl -sf "$BROKER_URL/health")
+HEALTH=$(curl_check "$BASE/health")
 echo "$HEALTH" | python3 -c "
 import json, sys
 data = json.load(sys.stdin)

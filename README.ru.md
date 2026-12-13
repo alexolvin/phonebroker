@@ -41,6 +41,26 @@
 - Опционально (удобство владельца): Windows-ноутбук с PowerShell 5.1+,
   `scrcpy` и `adb` для доступа к экрану
 
+### Требования к устройству
+
+Keyguard (экран блокировки) телефона должен быть **включён** для работы
+механизма разблокировки при старте лиза (`unlock_swipe`). Проверьте:
+
+```bash
+adb shell locksettings get-disabled
+# Ожидается: false
+```
+
+Если вывод `true`, включите keyguard без PIN:
+
+```bash
+adb shell locksettings set-disabled false
+```
+
+Брокер выполняет свайп (`unlock_swipe`) при старте лиза, чтобы снять
+keyguard. Если keyguard отключён, свайп не влияет, и приёмочный тест
+T17 (разблокировка при старте лиза) будет падать.
+
 ## Быстрый старт
 
 ```bash
@@ -100,8 +120,8 @@ clients:
 | `starvation_threshold` | Очередная аренда поднимается после N проверок | `5` |
 | `platforms.<id>.package` | Пакет, привязанный к площадке | `""` |
 | `platforms.<id>.keywords` | Ключевые слова для автоматического сопоставления | `[]` |
-| `platforms.<id>.limits` | Переопределение лимитов площадки | `{}` |
-| `defaults.background` / `defaults.interactive` | `min_interval_s`, `max_daily_leases` | см. файл |
+| `platforms.<id>.max_duration_s` | Переопределение максимального времени аренды (сек) | `{}` |
+| `defaults.background` / `defaults.interactive` | Максимальное время аренды (сек) по приоритету | см. файл |
 | `clients.<name>` | Запись на каждый клиентский проект (в локальном конфиге); для каждого генерируется токен | `{}` |
 | `data_dir` | SQLite + скриншоты | `/var/lib/phonebroker` |
 
@@ -113,12 +133,19 @@ clients:
 sudo make token PROJECT=client_a
 ```
 
+### Ограничение частоты
+
+Брокер не ограничивает частоту действий на площадках — это ответственность
+клиента. Брокер обеспечивает только: эксклюзивный доступ к телефону (один
+активный лиз), приоритетную очередь с защитой от голодания,
+`max_duration_s` (лимит длительности лиза) и timeout heartbeat.
+
 ## Использование
 
 Все проектные эндпоинты требуют `Authorization: Bearer <токен>`.
 
 ```bash
-# Запросить аренду (201 active, 202 waiting)
+# Запросить аренду (HTTP 201; в теле status "active" или "waiting")
 curl -X POST http://127.0.0.1:8090/lease \
   -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -d '{"platform":"vinted","operation":"listing","priority":"background","max_duration_s":600}'
@@ -138,7 +165,7 @@ curl -X DELETE http://127.0.0.1:8090/lease/<id> -H "Authorization: Bearer $TOKEN
 | Метод | Путь | Назначение |
 |---|---|---|
 | GET | `/health` | Состояние сервиса и телефона |
-| POST | `/lease` | Запрос аренды (201/202) |
+| POST | `/lease` | Запрос аренды (201; `status` — `active` или `waiting`) |
 | GET | `/lease/{id}` | Статус аренды |
 | DELETE | `/lease/{id}` | Завершить активную аренду |
 | POST | `/lease/{id}/heartbeat` | Heartbeat |
@@ -147,7 +174,7 @@ curl -X DELETE http://127.0.0.1:8090/lease/<id> -H "Authorization: Bearer $TOKEN
 | POST | `/maintenance/start` | Начать обслуживание (владелец) |
 | POST | `/maintenance/renew` | Продлить обслуживание (владелец) |
 | POST | `/maintenance/end` | Завершить обслуживание (владелец) |
-| POST | `/lease/{id}/ops/launch` | Запустить пакет площадки |
+| POST | `/lease/{id}/ops/launch` | Запуск: маркетплейс → пакет площадки; dev-лиз → `package` из тела (должен быть во владении) |
 | POST | `/lease/{id}/ops/tap` | Тап в `x`,`y` |
 | POST | `/lease/{id}/ops/tap_selector` | Тап по UI-селектору |
 | POST | `/lease/{id}/ops/swipe` | Свайп `x1,y1 → x2,y2` |
@@ -165,6 +192,189 @@ sudo make platform ID=olx_pl PACKAGE=pl.tablica   # привязка пакет�
 sudo make platform ID=olx_pl PACKAGE=-            # отвязка
 sudo make uninstall                # полный откат
 ```
+
+## Dev-режим
+
+Универсальный dev-режим: любой разрешённый клиент может установить и
+тестировать **любой** APK без правки конфигурации брокера. Защита —
+через **владение пакетом**: брокер записывает, какой клиент установил
+какой пакет; все операции над пакетом доступны только владельцу.
+
+### Конфигурация
+
+```yaml
+# config/broker.yaml (публичные значения)
+dev:
+  lease_platform: device
+  allowed_clients: []          # заполняется в broker.local.yaml
+  max_lease_s: 3600
+  # ... (op_timeouts_s, dumpsys_allow и т.д.)
+```
+
+```yaml
+# config/broker.local.yaml (gitignored)
+dev:
+  allowed_clients: [client_b]
+```
+
+Без per-platform `dev`-блоков. Без пиннинга сертификатов. Без
+`test_package`. Псевдо-платформа `device` — единственная точка входа
+для всех dev-клиентов.
+
+### Правила владения пакетами
+
+| Операция | Правило |
+|---|---|
+| `install` | Любой APK. Пакет, версия, сертификат — из APK. Уже установлен и принадлежит другому клиенту → `409`. Kind определяется по `<instrumentation>` в манифесте |
+| `uninstall`, `clear_data`, `force_stop`, `start_timing`, `pull_app_file`, `app_locale`, `logcat`, `dumpsys pkg/…` | Параметр `package` обязателен. Пакет должен принадлежать клиенту → иначе `403`. После `uninstall` владение снимается |
+| `instrument` | `test_package` и его `target_package` должны принадлежать клиенту |
+| `device_info`, `dumpsys power/window/…`, `push_fixture`, `clear_fixtures`, `screen_timeout`, `media_volume`, `screenrecord` | Без пакета; доступны в любом dev-лизе |
+| Конец лиза | force-stop всех пакетов клиента + восстановление настроек |
+
+### Операции
+
+| Метод | Путь | Назначение |
+|---|---|---|
+| POST | `/lease/{id}/dev/device_info` | Модель, SDK, размер экрана |
+| POST | `/lease/{id}/dev/install` | Установка APK (multipart `apk`) |
+| POST | `/lease/{id}/dev/uninstall` | `{"package": "…"}` |
+| POST | `/lease/{id}/dev/clear_data` | `{"package": "…"}` → `pm clear` |
+| POST | `/lease/{id}/dev/force_stop` | `{"package": "…"}` |
+| POST | `/lease/{id}/dev/instrument` | `{"test_package": "…", "class_path"?}` |
+| POST | `/lease/{id}/dev/logcat` | `{"package": "…", "since_utc"?}` |
+| POST | `/lease/{id}/dev/dumpsys` | `{"service": "…", "package"?}` |
+| POST | `/lease/{id}/dev/pull_app_file` | `{"package": "…", "path": "files/…"}` |
+| POST | `/lease/{id}/dev/push_fixture` | multipart `file`, `kind`, `name` |
+| POST | `/lease/{id}/dev/clear_fixtures` | Удаление fixtures + MediaStore |
+| POST | `/lease/{id}/dev/screen_timeout` | `{"ms": …}` — также сохраняет и отключает `stay_on_while_plugged_in` на время лиза (восстанавливается в конце лиза), чтобы экран реально гас при подключённом зарядке |
+| POST | `/lease/{id}/dev/media_volume` | `{"index": …}` |
+| POST | `/lease/{id}/dev/app_locale` | `{"package": "…", "locale": "…"}` |
+| POST | `/lease/{id}/dev/screenrecord` | `{"seconds": …}` → MP4 |
+| POST | `/lease/{id}/dev/start_timing` | `{"package": "…"}` → cold-start ms |
+| GET | `/lease/{id}/dev/artifacts` | Список артефактов |
+| GET | `/lease/{id}/dev/artifacts/{name}` | Загрузка артефакта |
+
+### MIUI / HyperOS: фоновый запуск, AppOps (`post_install_appops`)
+
+На устройствах Xiaomi / HyperOS instrumented UI-тесты, которые показывают
+всплывающее окно в фоне, блокируются, пока для приложения не разрешены две
+группы AppOps: «Отображать всплывающие окна в фоновом режиме» и «Автозапуск».
+Переключение этих тумблеров меняет три AppOps, которые **теряются при каждой
+переустановке** (свежая установка снова `ignore`/`default`), и которые система
+асинхронно **пересоздаёт сразу после установки** (немедленный `set` сбрасывается
+обратно).
+
+Поэтому после каждой успешной установки `kind=app` брокер автоматически
+устанавливает op-ы из `dev.post_install_appops` в `allow` — после короткой
+выдержки, с read-back проверкой и повтором — и возвращает результат в поле
+`post_install` ответа установки и в журнал операций:
+
+```json
+"post_install": {
+  "ok": true,
+  "ops": [ {"op": "10008", "ok": true, "error": ""}, … ]
+}
+```
+
+Список op-ов по умолчанию для эталонного устройства Xiaomi (`10008` =
+всплывающие окна в фоне, `10021` = автозапуск):
+
+```yaml
+dev:
+  post_install_appops:
+    - "10008"
+    - "10021"
+    - "ACCESS_RESTRICTED_SETTINGS"
+```
+
+Полный эксперимент (дифф AppOps, причинность deny/allow, как устанавливать и
+сбрасывать) — в `docs/miui_background_start.md`. Список живёт в конфиге,
+поэтому настраивается под устройство: на не-Xiaomi устройстве поставьте `[]`,
+чтобы пропустить post-install шаг.
+
+### `pull_app_file`: package приложения vs `.test`-package
+
+`pull_app_file` читает файл из приватного data-каталога приложения через
+`run-as`, который работает только для **debuggable**-сборки:
+
+- **package приложения** (ваша `…debug`-сборка, debuggable) → работает
+  (`200`, возвращает файл). Неправильный/несуществующий путь → `500`.
+- **`.test`-package** (androidTest-APK — release-сборка, не debuggable) → `403`
+  с понятным detail («not debuggable»). Это ожидаемо — тестовый APK не
+  приложение; тяните файл из package приложения.
+
+### Пример: curl-сессия
+
+```bash
+# Создать dev-лиз (platform всегда "device")
+LEASE=$(curl -s -X POST http://127.0.0.1:8090/lease \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"platform":"device","operation":"install","priority":"interactive","max_duration_s":3600}' \
+  | python3 -c "import sys,json; print(json.load(sys.stdin)['id'])")
+
+# Установить APK (kind определяется автоматически)
+curl -X POST "http://127.0.0.1:8090/lease/$LEASE/dev/install" \
+  -H "Authorization: Bearer $TOKEN" -F apk=@app-debug.apk
+
+# Запустить приложение. Точка запуска одна (ops/launch): для dev-лиза
+# передаётся `package`, который вы установили, — он принадлежит вам, поэтому
+# его можно запускать из любого вашего dev-лиза (владение по клиенту, не по лизу).
+curl -X POST "http://127.0.0.1:8090/lease/$LEASE/ops/launch" \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"package":"com.example.myapp.debug"}'
+
+# Запустить instrument-тесты
+curl -X POST "http://127.0.0.1:8090/lease/$LEASE/dev/instrument" \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"test_package":"com.example.myapp.debug.test"}'
+
+# Очистить данные приложения
+curl -X POST "http://127.0.0.1:8090/lease/$LEASE/dev/clear_data" \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"package":"com.example.myapp.debug"}'
+
+# Завершить лиз
+curl -X DELETE "http://127.0.0.1:8090/lease/$LEASE" -H "Authorization: Bearer $TOKEN"
+```
+
+### Долгий тап (press-and-hold)
+
+Используйте `ops/swipe` с одинаковыми координатами начала и конца
+и параметром `duration_ms`:
+
+```bash
+curl -X POST "http://127.0.0.1:8090/lease/$LEASE/ops/swipe" \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"x1":540,"y1":1200,"x2":540,"y2":1200,"duration_ms":800}'
+```
+
+## Удалённый доступ
+
+Если `remote.tailscale_serve_https_port` задан (в `config/broker.local.yaml`
+или `config/broker.yaml`), `make install` публикует API брокера через
+Tailscale HTTPS:
+
+```yaml
+# config/broker.local.yaml
+remote:
+  tailscale_serve_https_port: 8444
+```
+
+Установщик выполняет:
+
+```bash
+tailscale serve --bg --https=8444 http://127.0.0.1:8090
+```
+
+После установки API доступен с любой машины в Tailscale:
+
+```bash
+curl https://<hostname>.<tailnet>.ts.net:8444/health
+```
+
+`make uninstall` снимает публикацию (`tailscale serve --https=8444 off`).
+Порт не должен быть занят другой записью `tailscale serve`; иначе
+установщик завершается ошибкой с выводом `serve status`.
 
 ## Операции
 

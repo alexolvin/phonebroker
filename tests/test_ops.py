@@ -141,3 +141,73 @@ async def test_maintenance_blocks_ops(client, active_lease, db_conn):
     finally:
         db_conn.execute("DELETE FROM maintenance WHERE id=1")
         db_conn.commit()
+
+
+# ─── push_media ─────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+@patch("phonebroker.api.ops.media.push_files")
+async def test_push_media_success(mock_push, client, active_lease):
+    """push_media uploads files, registers them, and returns the method used."""
+    mock_push.return_value = (["a.jpg", "b.png"], "b2", [])
+    resp = await client.post(
+        f"/lease/{active_lease}/ops/push_media",
+        files=[
+            ("files", ("a.jpg", b"img1", "image/jpeg")),
+            ("files", ("b.png", b"img2", "image/png")),
+        ],
+        headers={"Authorization": "Bearer test_token_client_a"},
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["pushed"] == ["a.jpg", "b.png"]
+    assert data["method"] == "b2"
+    assert data["directory"].endswith(f"/{active_lease}")
+    # push_files received the (filename, content) tuples
+    args = mock_push.call_args[0]
+    assert args[0] == active_lease
+    assert args[1] == [("a.jpg", b"img1"), ("b.png", b"img2")]
+
+
+@pytest.mark.asyncio
+async def test_push_media_no_files(client, active_lease):
+    """push_media with no files → 400."""
+    resp = await client.post(
+        f"/lease/{active_lease}/ops/push_media",
+        headers={"Authorization": "Bearer test_token_client_a"},
+    )
+    assert resp.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_push_media_invalid_extension(client, active_lease):
+    """push_media with a non-image file → 400."""
+    resp = await client.post(
+        f"/lease/{active_lease}/ops/push_media",
+        files=[("files", ("evil.txt", b"hello", "text/plain"))],
+        headers={"Authorization": "Bearer test_token_client_a"},
+    )
+    assert resp.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_push_media_file_too_large(client, active_lease):
+    """push_media with a file over 15 MB → 400."""
+    resp = await client.post(
+        f"/lease/{active_lease}/ops/push_media",
+        files=[("files", ("big.jpg", b"x" * (15 * 1024 * 1024 + 1), "image/jpeg"))],
+        headers={"Authorization": "Bearer test_token_client_a"},
+    )
+    assert resp.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_push_media_requires_active_lease(client):
+    """push_media on a non-existent lease → 404."""
+    resp = await client.post(
+        "/lease/nonexistent/ops/push_media",
+        files=[("files", ("a.jpg", b"img", "image/jpeg"))],
+        headers={"Authorization": "Bearer test_token_client_a"},
+    )
+    assert resp.status_code == 404

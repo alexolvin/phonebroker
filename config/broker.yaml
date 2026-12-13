@@ -7,6 +7,8 @@ heartbeat_timeout_s: 60
 check_interval_s: 2
 starvation_threshold: 5
 journal_retention_days: 90
+# Seconds config-changing commands wait for /health 200 after a broker restart.
+restart_readiness_timeout_s: 30
 
 adb:
   # Real serial goes in config/broker.local.yaml (gitignored) — see README.
@@ -26,44 +28,84 @@ adbkeyboard:
   url: "https://github.com/senzhk/ADBKeyBoard/releases/download/v2.4-dev/keyboardservice-debug.apk"
   sha256: "e0d0cf276b710cb34c46121f58720f5285a83ed410b0d45f57a0677b67dc2852"
 
+telegram:
+  api_base_url: "https://api.telegram.org"
+
 platforms:
   vinted:
     package: ""
     keywords: [vinted]
-    limits: {}
+    max_duration_s:
+      background: 900
   facebook_marketplace:
     package: ""
     keywords: [facebook, fb, marketplace, messenger]
-    limits: {}
   sbazar_cz:
     package: ""
-    keywords: [sbazar, bazo]
-    limits: {}
+    # "bazo" also matches cz.ackee.bazos; keep this to the Sbazar package only.
+    keywords: [sbazar]
+    max_duration_s:
+      interactive: 600
+  bazos_cz:
+    package: ""
+    keywords: [ackee.bazos]
   kleinanzeigen_de:
     package: ""
     keywords: [kleinanzeigen, ebay]
-    limits: {}
   willhaben_at:
     package: ""
     keywords: [willhaben]
-    limits: {}
   olx_pl:
     package: ""
     keywords: [olx, tablica]
-    limits: {}
+  sreality_cz:
+    package: "cz.seznam.sreality"
+    keywords: [sreality]
 
 defaults:
-  background:
-    min_interval_s: 300
-    max_daily_leases: 10
-  interactive:
-    min_interval_s: 0
-    max_daily_leases: 50
+  background: 300
+  interactive: 600
 
 # Client projects are defined in config/broker.local.yaml (gitignored):
 #   clients:
 #     client_a:
 #       env_file: "/path/to/client/project/.env"
-clients: {}
+# diag — read-only diagnostics client (GET /diagnostics/device). Set its
+# env_file in broker.local.yaml so install writes the token to a local .env.
+clients:
+  diag:
+    env_file: ""
 
 data_dir: "/var/lib/phonebroker"
+
+media:
+  register_methods: [b1, b2]
+
+dev:
+  lease_platform: device
+  allowed_clients: []  # filled in broker.local.yaml
+  max_lease_s: 3600
+  max_upload_mb: 200
+  max_artifact_inline_kb: 512
+  artifact_retention_days: 30
+  op_timeouts_s: {default: 30, install: 180, instrument: 1800, screenrecord: 45, pull: 120, logcat: 60}
+  dumpsys_allow: [power, window, "media.audio_flinger", audio, meminfo, gfxinfo, package, activity]
+  locales_allow: [en-US, ru-RU]
+  app_file_path_re: '^(files|cache|databases)/[A-Za-z0-9._/-]{1,200}$'
+  instrument_class_re: '^[A-Za-z0-9_.]+(#[A-Za-z0-9_]+)?$'
+  fixture_name_re: '^[A-Za-z0-9._-]{1,100}$'
+  fixtures_dirs: {audio: "/sdcard/Music/PhoneBrokerFixtures", image: "/sdcard/Pictures/PhoneBrokerFixtures"}
+  screen_timeout_ms_range: [10000, 1800000]
+  screenrecord_max_s: 30
+  logcat_max_lines: 200000
+  # AppOps the broker sets to `allow` after each successful dev install of a
+  # kind=app package (PB-U4 §2.2). On Xiaomi/MIUI/HyperOS the app must be
+  # allowed to start activities / show floating windows in the background and to
+  # autostart; the grant is bound to the install and lost on uninstall, so the
+  # broker re-applies it on every install. Numeric codes are the `appops set`
+  # names (the `MIUIOP(…)` labels are display-only). See
+  # docs/miui_background_start.md. Empty list = no post-install appops.
+  post_install_appops: ["10008", "10021", "ACCESS_RESTRICTED_SETTINGS"]
+
+remote:
+  tailscale_serve_https_port: null
